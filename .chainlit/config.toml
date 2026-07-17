@@ -1,0 +1,9 @@
+[project]
+name = "学术论文助手"
+
+[features]
+spontaneous_file_upload = true
+
+[UI]
+name = "学术论文助手"
+description = "AI 驱动的学术论文分析助手 - 搜索、解析、记忆"
