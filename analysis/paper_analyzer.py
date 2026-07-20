@@ -7,13 +7,20 @@
 from langchain_openai import ChatOpenAI
 from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
 
+_llm = None
 
-_llm = ChatOpenAI(
-    model=LLM_MODEL,
-    openai_api_key=LLM_API_KEY,
-    openai_api_base=LLM_BASE_URL,
-    temperature=0.1,
-)
+
+def _get_llm():
+    """惰性初始化 LLM 客户端，避免 import 时就需要 API Key。"""
+    global _llm
+    if _llm is None:
+        _llm = ChatOpenAI(
+            model=LLM_MODEL,
+            openai_api_key=LLM_API_KEY,
+            openai_api_base=LLM_BASE_URL,
+            temperature=0.1,
+        )
+    return _llm
 
 
 # ---- 第一层：快速扫描 ----
@@ -33,7 +40,7 @@ SCAN_PROMPT = """你是学术论文分析专家。请阅读以下论文的摘要
 
 def scan_paper(text: str) -> str:
     """第一层：快速扫描摘要+引言+结论部分。"""
-    response = _llm.invoke(SCAN_PROMPT.format(text=text[:15000]))
+    response = _get_llm().invoke(SCAN_PROMPT.format(text=text[:15000]))
     return response.content
 
 
@@ -67,13 +74,13 @@ EXPERIMENT_PROMPT = """你是学术论文分析专家。请仔细分析以下论
 
 def analyze_method(text: str) -> str:
     """第二层A：精读方法部分。"""
-    response = _llm.invoke(METHOD_PROMPT.format(text=text))
+    response = _get_llm().invoke(METHOD_PROMPT.format(text=text))
     return response.content
 
 
 def analyze_experiment(text: str) -> str:
     """第二层B：精读实验部分。"""
-    response = _llm.invoke(EXPERIMENT_PROMPT.format(text=text))
+    response = _get_llm().invoke(EXPERIMENT_PROMPT.format(text=text))
     return response.content
 
 
@@ -116,7 +123,7 @@ SYNTHESIS_PROMPT = """你是学术论文分析专家。基于以下各层分析�
 
 def synthesize(scan_result: str, method_result: str, experiment_result: str) -> str:
     """第三层：综合汇总。"""
-    response = _llm.invoke(SYNTHESIS_PROMPT.format(
+    response = _get_llm().invoke(SYNTHESIS_PROMPT.format(
         scan=scan_result,
         method=method_result,
         experiment=experiment_result,

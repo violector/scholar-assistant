@@ -6,13 +6,32 @@ arxiv-mcp-server 提供的工具：
 - download_paper: 下载论文
 - read_paper: 读取论文 Markdown 内容
 - list_papers: 列出已下载论文
+
+注意：我们没有直接使用 langchain-mcp-adapters 的 MultiServerMCPClient，
+因为需要在同步 LangChain Tool 中管理 MCP 的异步 STDIO 生命周期，
+并保持对会话和错误处理的精细控制。
 """
 
 import asyncio
-from typing import List, Optional
+import atexit
+import logging
+from typing import Optional
+
 from langchain_core.tools import tool
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+
+from config import ARXIV_STORAGE_PATH
+
+logger = logging.getLogger(__name__)
+
+# ---- nest_asyncio 补丁（模块级，仅施加一次） ----
+
+try:
+    import nest_asyncio
+    nest_asyncio.apply()
+except ImportError:
+    pass
 
 
 # ---- MCP 客户端管理 ----
@@ -21,7 +40,7 @@ _server_params = StdioServerParameters(
     command="uv",
     args=[
         "tool", "run", "arxiv-mcp-server",
-        "--storage-path", "papers_storage"
+        "--storage-path", ARXIV_STORAGE_PATH,
     ],
 )
 
@@ -31,16 +50,34 @@ class MCPClientManager:
 
     def __init__(self):
         self._session: Optional[ClientSession] = None
+        self._ctx = None
+        self._lock = asyncio.Lock()
 
     async def _get_session(self) -> ClientSession:
-        if self._session is None:
-            # stdio_client 返回 (read, write) 流
-            self._ctx = stdio_client(_server_params)
-            read, write = await self._ctx.__aenter__()
-            self._session = ClientSession(read, write)
-            await self._session.__aenter__()
-            await self._session.initialize()
-        return self._session
+        if self._session is not None:
+            return self._session
+        async with self._lock:
+            if self._session is not None:
+                return self._session
+            logger.info("Initializing MCP session...")
+            try:
+                self._ctx = stdio_client(_server_params)
+                read, write = await self._ctx.__aenter__()
+                self._session = ClientSession(read, write)
+                await self._session.__aenter__()
+                await self._session.initialize()
+                logger.info("MCP session initialized")
+                return self._session
+            except Exception:
+                # 部分初始化失败时清理已分配的资源，避免子进程泄漏
+                if self._ctx is not None:
+                    try:
+                        await self._ctx.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                self._ctx = None
+                self._session = None
+                raise
 
     async def call_tool(self, tool_name: str, arguments: dict) -> str:
         session = await self._get_session()
@@ -57,14 +94,32 @@ class MCPClientManager:
         return "\n".join(parts)
 
     async def close(self):
-        if self._session is not None:
-            await self._session.__aexit__(None, None, None)
-            await self._ctx.__aexit__(None, None, None)
-            self._session = None
+        async with self._lock:
+            if self._session is not None:
+                logger.info("Closing MCP session...")
+                await self._session.__aexit__(None, None, None)
+                await self._ctx.__aexit__(None, None, None)
+                self._session = None
+                self._ctx = None
 
 
 # 全局单例
 _mcp_manager = MCPClientManager()
+
+
+# ---- 进程退出清理 ----
+
+def _cleanup_mcp():
+    """注册 atexit 钩子，确保 MCP 子进程不会成为僵尸进程。"""
+    try:
+        loop = asyncio.get_event_loop()
+        if not loop.is_running():
+            loop.run_until_complete(_mcp_manager.close())
+    except Exception:
+        logger.debug("MCP cleanup raised an exception", exc_info=True)
+
+
+atexit.register(_cleanup_mcp)
 
 
 # ---- 同步包装器（供 LangChain Tool 使用） ----
@@ -73,12 +128,11 @@ def _run_async(coro):
     """在同步函数中运行异步协程的辅助函数。"""
     try:
         loop = asyncio.get_running_loop()
-        # 已有事件循环，使用 nest_asyncio 或创建新任务
-        import nest_asyncio
-        nest_asyncio.apply()
-        return loop.run_until_complete(coro)
     except RuntimeError:
+        # 无事件循环，直接创建新的
         return asyncio.run(coro)
+    # 已有事件循环（如 Chainlit 环境），复用
+    return loop.run_until_complete(coro)
 
 
 # ---- LangChain Tools ----
@@ -104,14 +158,18 @@ def search_papers(
     返回:
         搜索结果的 JSON 字符串，包含论文标题、作者、摘要、arxiv_id 等
     """
-    args = {"query": query, "max_results": max_results, "sort_by": sort_by}
-    if date_from:
-        args["date_from"] = date_from
-    if date_to:
-        args["date_to"] = date_to
-    if categories:
-        args["categories"] = [c.strip() for c in categories.split(",")]
-    return _run_async(_mcp_manager.call_tool("search_papers", args))
+    try:
+        args = {"query": query, "max_results": max_results, "sort_by": sort_by}
+        if date_from:
+            args["date_from"] = date_from
+        if date_to:
+            args["date_to"] = date_to
+        if categories:
+            args["categories"] = [c.strip() for c in categories.split(",")]
+        return _run_async(_mcp_manager.call_tool("search_papers", args))
+    except Exception as e:
+        logger.exception("search_papers failed")
+        return f"搜索论文时出错: {str(e)}"
 
 
 @tool
@@ -123,7 +181,11 @@ def download_paper(paper_id: str) -> str:
     返回:
         下载状态信息，包含 content_length、returned_chars 等
     """
-    return _run_async(_mcp_manager.call_tool("download_paper", {"paper_id": paper_id}))
+    try:
+        return _run_async(_mcp_manager.call_tool("download_paper", {"paper_id": paper_id}))
+    except Exception as e:
+        logger.exception("download_paper failed")
+        return f"下载论文时出错: {str(e)}"
 
 
 @tool
@@ -137,11 +199,15 @@ def read_paper(paper_id: str, start: int = 0, max_chars: int = 10000) -> str:
     返回:
         论文 Markdown 文本内容
     """
-    return _run_async(_mcp_manager.call_tool("read_paper", {
-        "paper_id": paper_id,
-        "start": start,
-        "max_chars": max_chars,
-    }))
+    try:
+        return _run_async(_mcp_manager.call_tool("read_paper", {
+            "paper_id": paper_id,
+            "start": start,
+            "max_chars": max_chars,
+        }))
+    except Exception as e:
+        logger.exception("read_paper failed")
+        return f"读取论文时出错: {str(e)}"
 
 
 @tool
@@ -151,7 +217,11 @@ def list_papers() -> str:
     返回:
         已下载论文的 arXiv ID 列表
     """
-    return _run_async(_mcp_manager.call_tool("list_papers", {}))
+    try:
+        return _run_async(_mcp_manager.call_tool("list_papers", {}))
+    except Exception as e:
+        logger.exception("list_papers failed")
+        return f"列出论文时出错: {str(e)}"
 
 
 def get_mcp_tools() -> list:

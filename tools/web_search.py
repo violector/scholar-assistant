@@ -1,7 +1,11 @@
 """DuckDuckGo 联网搜索工具，用于查找作者信息和会议/期刊排名。"""
 
+import logging
+
 from langchain_core.tools import tool
 from duckduckgo_search import DDGS
+
+logger = logging.getLogger(__name__)
 
 
 @tool
@@ -14,9 +18,14 @@ def web_search(query: str, max_results: int = 5) -> str:
     返回:
         搜索结果，每项包含 title、url、snippet
     """
+    if not query or not query.strip():
+        return "搜索出错: query 不能为空"
+    if max_results < 1:
+        max_results = 5
+
     try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=max_results))
+        with DDGS(timeout=10) as ddgs:
+            results = list(ddgs.text(query.strip(), max_results=max_results))
         if not results:
             return f"未找到与 '{query}' 相关的结果。"
         output_lines = []
@@ -28,6 +37,7 @@ def web_search(query: str, max_results: int = 5) -> str:
             )
         return "\n".join(output_lines)
     except Exception as e:
+        logger.exception("web_search failed for query=%r", query)
         return f"搜索出错: {str(e)}"
 
 
