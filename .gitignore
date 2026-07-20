@@ -4,3 +4,7 @@ __pycache__/
 chroma_db/
 papers_storage/
 .env
+.env.local
+.env.example
+.chainlit/config.toml
+.chainlit/translations/
