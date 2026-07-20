@@ -2,8 +2,7 @@
 
 import chainlit as cl
 from agent import create_agent
-from langchain_core.messages import HumanMessage, AIMessage
-
+from langchain_core.messages import HumanMessage
 
 _agent = None
 
@@ -44,29 +43,37 @@ async def on_message(message: cl.Message):
     await processing_msg.send()
 
     try:
-        final_response = ""
-        async for event in agent.astream(
+        # 使用 ainvoke 代替 astream，更稳定可靠
+        result = await agent.ainvoke(
             {"messages": message_history},
             config={"recursion_limit": 30},
-        ):
-            if "agent" in event:
-                agent_msgs = event["agent"].get("messages", [])
-            elif "messages" in event:
-                agent_msgs = event["messages"]
-            else:
-                continue
+        )
 
-            if agent_msgs:
-                last_msg = agent_msgs[-1]
-                if hasattr(last_msg, "content") and last_msg.content:
-                    final_response = last_msg.content
+        # 提取最后一条 AI 消息
+        messages = result.get("messages", [])
+        final_response = ""
+        for msg in reversed(messages):
+            if hasattr(msg, "content") and msg.content and not hasattr(msg, "tool_calls"):
+                # 跳过没有 content 的或 tool_calls 消息
+                if getattr(msg, "type", "") == "ai":
+                    final_response = msg.content
+                    break
 
-        message_history.append(AIMessage(content=final_response))
-        cl.user_session.set("message_history", message_history)
+        if not final_response and messages:
+            # fallback: 取最后一条有内容的消息
+            for msg in reversed(messages):
+                if hasattr(msg, "content") and msg.content:
+                    final_response = msg.content
+                    break
+
+        message_history = messages
+        cl.user_session.set("message_history", list(message_history))
 
         processing_msg.content = final_response if final_response else "抱歉，未能获取分析结果。"
         await processing_msg.update()
 
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         processing_msg.content = f"❌ 处理出错: {str(e)}"
         await processing_msg.update()
