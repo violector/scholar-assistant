@@ -54,9 +54,6 @@ uv tool install arxiv-mcp-server
 export LLM_API_KEY="your-deepseek-api-key"
 # 可选：自定义 API 地址
 export LLM_BASE_URL="https://api.deepseek.com"
-# 可选：切换模型
-export LLM_MODEL="deepseek-chat"
-```
 
 ### 3. 启动
 
